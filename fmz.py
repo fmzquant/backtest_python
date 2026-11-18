@@ -800,6 +800,41 @@ class CtxError(Exception):
     """ctx.order / ctx.cancel / ctx.submit 的失败返回值（不抛，用 isinstance 判），与实盘相同"""
 
 
+class CtxApp(object):
+    """ctx.app：前端通道。回测里没有页面，怎么处理由引擎定（三种语言同一处）：往页面推的丢弃、
+    查询类的按没人在看回答，回测照常跑；带超时等页面消息的（poll(timeout_ms > 0)）终止回测"""
+
+    def __init__(self, api):
+        self._api = api
+
+    def _call(self, m, *a):
+        r = self._api(b'Ctx_Call', 'app', json.dumps({"m": m, "a": list(a)}))
+        if 'e' in r:
+            raise Exception(r['e'])
+        return json.loads(r['r'])
+
+    def poll(self, timeout_ms=0):
+        return self._call('poll', timeout_ms or 0)
+
+    def reply(self, *args, **kwargs):
+        return self._call('reply')
+
+    fail = reply
+
+    def publish(self, *args, **kwargs):
+        return self._call('publish')
+
+    def send(self, *args, **kwargs):
+        return self._call('send')
+
+    def subscribers(self, *args, **kwargs):
+        return self._call('subscribers')
+
+    @property
+    def connected(self):
+        return self._call('connected')
+
+
 class Ctx(object):
     """策略里的全局 ctx（实现在引擎里，三种语言共用；这里只是 Python 的外形，与实盘相同）"""
 
@@ -810,6 +845,7 @@ class Ctx(object):
     def __init__(self, api):
         self._api = api
         _CTX_OF_EVENT[0] = self
+        self.app = CtxApp(api)
 
     def _reply(self, method, args):
         return self._api(b'Ctx_Call', method, args if isinstance(args, str) else json.dumps(args))
@@ -1650,7 +1686,7 @@ class VCtx(object):
             js = os.path.join(tmpCache, crcFile)
             if os.path.exists(js):
                 b = open(js, 'rb').read()
-                if taskUUID() is None or "2f19df0433eacbe02358fe97f139885a" in str(b):
+                if taskUUID() is None or "4bfa07e7ba6698d2124970e2930ff420" in str(b):
                     hdic = json_loads(b)
             loader = os.path.join(tmpCache, soName)
             update = False
