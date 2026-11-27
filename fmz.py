@@ -1686,7 +1686,7 @@ class VCtx(object):
             js = os.path.join(tmpCache, crcFile)
             if os.path.exists(js):
                 b = open(js, 'rb').read()
-                if taskUUID() is None or "4bfa07e7ba6698d2124970e2930ff420" in str(b):
+                if taskUUID() is None or "b8d0995fccd11d98e83bbf9fc1676ed8" in str(b):
                     hdic = json_loads(b)
             loader = os.path.join(tmpCache, soName)
             update = False
