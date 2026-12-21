@@ -1253,6 +1253,27 @@ class Exchange:
         return int(self.period/1000)
 
     def SetContractType(self, symbol):
+        # 实盘的 Python 接受完整的品种代码 "BTC_USDT.swap":同时切换交易对与合约
+        # (client/sdk/legacy/python/fmz.py)。回测也照做:先切交易对,再把合约段交给引擎;
+        # 合约切不成时交易对换回去,两样都保持原样。国内期货和股票的合约码不是"交易对.合约"
+        # (富途 / IB 的代码自己带点),原样交给引擎。
+        if '.' in symbol and self.name not in ('Futures_CTP', 'Futures_XTP', 'Futures_Futu', 'Futures_IB'):
+            pair, ct = symbol.split('.', 1)
+            if len(pair.split('_')) == 2 and ct:
+                prev = self.currency
+                if pair != prev:
+                    self.SetCurrency(pair)
+                r = None
+                try:
+                    r = self.api(b'Exchange_SetContractType', self.idx, ct)
+                finally:
+                    # 返回空或抛错(没有这个合约的行情)都算没切成
+                    if r is None and pair != prev:
+                        self.SetCurrency(prev)
+                if r is None:
+                    return None
+                self.ct = ct
+                return json.loads(r) if r else True
         r = self.api(b'Exchange_SetContractType', self.idx, symbol)
         if r is None:
             return None
@@ -1686,7 +1707,7 @@ class VCtx(object):
             js = os.path.join(tmpCache, crcFile)
             if os.path.exists(js):
                 b = open(js, 'rb').read()
-                if taskUUID() is None or "b8d0995fccd11d98e83bbf9fc1676ed8" in str(b):
+                if taskUUID() is None or "5d72e971a4423155412ed88687d4ce3d" in str(b):
                     hdic = json_loads(b)
             loader = os.path.join(tmpCache, soName)
             update = False
