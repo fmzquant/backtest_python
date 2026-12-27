@@ -594,6 +594,8 @@ except ImportError:
     talib = DummyModule('talib')
 
 
+# “>>> browser” 到 “<<< browser” 之间的几段，浏览器里的 Python 回测用的是同一份（tools/build.py 的 browser_py 取出）
+# >>> browser
 class dic2obj(dict):
     def __getattr__(self, name):
         if name in self:
@@ -610,6 +612,7 @@ class dic2obj(dict):
         else:
             raise AttributeError("no attribute '%s'" % name)
 
+# <<< browser
 def _status_arg(item):
     """LogStatus 参数整形，对齐 JS：字典 / 列表 → JSON 文本（NaN / ±inf 写 null），前端据此渲染
     状态栏组件；单独传的 NaN / ±inf 写成文字 nan / inf；其余原样。表格由调用方先包好反引号。"""
@@ -707,6 +710,7 @@ def _positions(v):
 def _order_id(r):
     return int(r) if r is not None and r > 0 else None
 
+# >>> browser
 def _ctx_objify(v):
     """引擎 JSON → 带属性访问的 dict（`b.bids` 与 `b["bids"]` 都能用）"""
     if isinstance(v, dict) and not isinstance(v, dic2obj):
@@ -954,6 +958,7 @@ class AsyncRet:
     def __repr__(self):
         return '<Go %d>' % AsyncRet.routineId
 
+# <<< browser
 class Exchange:
     def __init__(self, api, idx, opt, cfg):
         self.api = api
@@ -1121,9 +1126,9 @@ class Exchange:
         # 引擎说表没变就不再取、不再解析；给策略的是副本，改了不影响下一次
         v = self.api(b'Exchange_MarketsVersion', self.idx)
         if v != self._markets_version:
-            self._markets = json.loads(self.api(b'Exchange_GetMarkets', self.idx))
+            self._markets = json.loads(self.api(b'Exchange_GetMarkets', self.idx), object_hook=dic2obj)
             self._markets_version = v
-        return {k: m.copy() for k, m in self._markets.items()}
+        return dic2obj([(k, dic2obj(m)) for k, m in self._markets.items()])
 
     def GetTicker(self, symbol=''):
         return _ticker(self._rated(self.api(b'Exchange_GetTicker', self.idx, symbol), _TICKER_PX))
@@ -1273,12 +1278,12 @@ class Exchange:
                 if r is None:
                     return None
                 self.ct = ct
-                return json.loads(r) if r else True
+                return json.loads(r, object_hook=dic2obj) if r else True
         r = self.api(b'Exchange_SetContractType', self.idx, symbol)
         if r is None:
             return None
         self.ct = symbol
-        return json.loads(r) if r else True
+        return json.loads(r, object_hook=dic2obj) if r else True
 
     def SetMarginLevel(self, symbol, level=None):
         if isinstance(symbol, int) or isinstance(symbol, float):
@@ -1668,6 +1673,51 @@ def parseTask(s):
         options['RetFlags'] |= BT_Accounts_PnL
     return {'Exchanges': exchanges, 'Options': options}
 
+def loadEngine(dataServer):
+    '''引擎库：./depends 里有就用它，否则从数据服务下载（按平台名，本地有缓存），返回 (库, 平台)'''
+    osName = platform.system()
+    archName = platform.architecture()[0]
+    # processor() is "arm" only on macOS; Linux reports "aarch64"/"armv7l" (or "")
+    machine = platform.machine().lower()
+    if platform.processor() == "arm" or machine.startswith("arm") or machine.startswith("aarch"):
+        archName = 'arm64' if archName == '64bit' else 'arm'
+    platformName = '%s/%s' % (osName.lower(), archName)
+    soName = 'backtest_py_%s_%s.so' % (osName.lower(), archName)
+    crcFile = 'md5.json'
+    loader = os.path.join("./depends", soName)
+    if not os.path.exists(loader):
+        hdic = {}
+        tmpCache = getCacheDir()
+        js = os.path.join(tmpCache, crcFile)
+        if os.path.exists(js):
+            b = open(js, 'rb').read()
+            if taskUUID() is None or "31d2e874809cee2885338ea055e81ae8" in str(b):
+                hdic = json_loads(b)
+        loader = os.path.join(tmpCache, soName)
+        update = False
+        if not os.path.exists(loader):
+            update = True
+        else:
+            old = md5.md5(open(loader, 'rb').read()).hexdigest()
+            if old != hdic.get(soName, None):
+                update = True
+                backup = os.path.join(tmpCache, old)
+                try:
+                    os.rename(loader, backup)
+                    os.remove(backup)
+                except:
+                    pass
+        if update:
+            writeAtomic(loader, httpGet(dataServer + "/dist/depends/" + soName))
+            writeAtomic(js, httpGet(dataServer + "/dist/depends/" + crcFile))
+    else:
+        print("load from debug mode", loader)
+    lib = ctypes.CDLL(os.path.abspath(loader))
+    if not hasattr(lib, 'api_call'):
+        # 旧引擎库（站点 /dist/depends/ 或本地缓存里还是旧版）：接口不同，用不了
+        raise Exception('backtest engine library %s is an old version (no api_call); update /dist/depends/ on the data server, or delete the cached file and run again' % loader)
+    return lib, platformName
+
 class Templates():
     pass
 
@@ -1691,51 +1741,11 @@ class VCtx(object):
 
         self.httpGetPtr = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))(self.httpGetCallback)
         self.progessCallbackPtr = ctypes.CFUNCTYPE(None, ctypes.c_char_p)(self.progressCallback)
-        osName = platform.system()
-        archName = platform.architecture()[0]
-        # processor() is "arm" only on macOS; Linux reports "aarch64"/"armv7l" (or "")
-        machine = platform.machine().lower()
-        if platform.processor() == "arm" or machine.startswith("arm") or machine.startswith("aarch"):
-            archName = 'arm64' if archName == '64bit' else 'arm'
-        self.os = '%s/%s' % (osName.lower(), archName)
-        soName = 'backtest_py_%s_%s.so' % (osName.lower(), archName)
-        crcFile = 'md5.json'
-        loader = os.path.join("./depends", soName)
-        if not os.path.exists(loader):
-            hdic = {}
-            tmpCache = getCacheDir()
-            js = os.path.join(tmpCache, crcFile)
-            if os.path.exists(js):
-                b = open(js, 'rb').read()
-                if taskUUID() is None or "6bde74b4272c91f20839b412864bdeac" in str(b):
-                    hdic = json_loads(b)
-            loader = os.path.join(tmpCache, soName)
-            update = False
-            if not os.path.exists(loader):
-                update = True
-            else:
-                old = md5.md5(open(loader, 'rb').read()).hexdigest()
-                if old != hdic.get(soName, None):
-                    update = True
-                    backup = os.path.join(tmpCache, old)
-                    try:
-                        os.rename(loader, backup)
-                        os.remove(backup)
-                    except:
-                        pass
-            if update:
-                writeAtomic(loader, httpGet(task["Options"]["DataServer"] + "/dist/depends/" + soName))
-                writeAtomic(js, httpGet(task["Options"]["DataServer"] + "/dist/depends/" + crcFile))
-        else:
-            print("load from debug mode", loader)
-        lib = ctypes.CDLL(os.path.abspath(loader))
-        if not hasattr(lib, 'api_call'):
-            # 旧引擎库（站点 /dist/depends/ 或本地缓存里还是旧版）：接口不同，用不了
-            raise Exception('backtest engine library %s is an old version (no api_call); update /dist/depends/ on the data server, or delete the cached file and run again' % loader)
+        lib, self.os = loadEngine(task['Options'].get('DataServer'))
         lib.api_backtest.restype = ctypes.c_void_p
         ctx = ctypes.c_void_p(lib.api_backtest(safe_str(json.dumps(task)), self.httpGetPtr, self.progessCallbackPtr, None))
         if not ctx:
-            raise 'Initialize backtest engine error'
+            raise Exception('Initialize backtest engine error')
         self.ctx = ctx
         self.lib = lib
         self.api = _Api(lib, ctx)
@@ -1931,14 +1941,14 @@ class VCtx(object):
             obj = json.loads(ret)
             body = obj.get('body')
             ret = dic2obj({'StatusCode': obj.get('status'), 'Length': len(body) if body else 0, 'Body': body,
-                           'Header': {k: [v] for k, v in (obj.get('headers') or {}).items()}})
+                           'Header': dic2obj([(k, [v]) for k, v in (obj.get('headers') or {}).items()])})
         return ret
 
     def g_HttpQuery_Go(self, *args):
         return AsyncRet(self.g_HttpQuery(*args))
 
     def g_JSONParse(self, s):
-        return json.loads(s)
+        return json.loads(s, object_hook=dic2obj)
 
     def g_UUID(self):
         return uuid.uuid4().hex.upper()
@@ -1962,7 +1972,7 @@ class VCtx(object):
         return self._encode(algo, 'raw', outputFormat, data)
 
     def g_SysInfo(self, attr=None):
-        r = json.loads(self.api(b'Ctx_Call', 'sysInfo', '')['r'])
+        r = json.loads(self.api(b'Ctx_Call', 'sysInfo', '')['r'], object_hook=dic2obj)
         return r if attr is None else r.get(str(attr))
 
     def g_EnableLogLocal(self, b):
@@ -2038,7 +2048,8 @@ class VCtx(object):
         return n
 
     def g__G(self, k='__wtf__', v='__wtf__'):
-        if k == '__wtf__':
+        # 同实盘：存成 JSON，读回来是新的一份，字典能用 .名字 取；NaN 存成 null
+        if isinstance(k, str) and k == '__wtf__':
             return 1
         elif k is None:
             self.kvdb = {}
@@ -2046,10 +2057,12 @@ class VCtx(object):
             k = k.lower()
             if v is None:
                 self.kvdb.pop(k, None)
-            elif v == '__wtf__':
-                return self.kvdb.get(k, None)
-            elif v is not None:
-                self.kvdb[k] = v
+            elif isinstance(v, str) and v == '__wtf__':
+                if k in self.kvdb:
+                    return json.loads(self.kvdb[k], object_hook=dic2obj, parse_constant=lambda c: None)
+                return None
+            else:
+                self.kvdb[k] = json.dumps(v, default=str)
 
     def g__CDelay(self, d):
         if d > 0:
@@ -2058,7 +2071,7 @@ class VCtx(object):
     def g__C(self, pfn, *arg):
         while True:
             ret = pfn(*arg)
-            if ret == False or ret is None:
+            if ret is False or ret is None:
                 self.g_Sleep(self.cRetryDelay)
             else:
                 return ret
@@ -2244,6 +2257,7 @@ class VCtx(object):
 
 class Backtest():
     def __init__(self, task, session):
+        self.crash = None
         self.session = session
         self.task = task
         self.gApis = {}
@@ -2319,9 +2333,509 @@ class Backtest():
             else:
                 tList = []
             tList = tList + traceback.format_exception_only(etype, value)
-            self.ctx.g_LogError(''.join(tList))
+            self.crash = ''.join(tList)
+            self.ctx.g_LogError(self.crash)
         self.ctx.Join()
         self.session.shutdown(socket.SHUT_RDWR)
+
+class TuningBacktest(Backtest):
+    '''调优里的一组：策略自己抛错退出时在结果里另外标出来，据此把这一组算作出错'''
+    def progressCallback(self, st):
+        if self.crash:
+            r = json_loads(st)
+            if r['TaskStatus'] == 1:
+                r['Crash'] = self.crash
+                st = safe_str(json.dumps(r))
+        Backtest.progressCallback(self, st)
+
+def runTuningBacktest(task, session):
+    TuningBacktest(task, session).Run()
+
+# 参数调优的调度：向引擎里的核心要几组参数，每组在自己的进程里跑一次普通回测，把结果交回去，直到核心说完了。
+# 构建时拼进 fmz.py 与 loader_tpl.py 的“TUNING”标记处（tools/build.py）；JavaScript 版是 glue/js/tuning.js，浏览器版在网页仓库。
+#
+# 每组一个新进程：策略的全局变量不会串到下一组，某一组崩溃、死循环、内存超限也不影响别的。
+# Linux 上从本进程 fork，引擎库和常用的包只装载一次；其它系统另起解释器，重新执行同一份代码。
+# 并发多少、谁先跑完都不影响结果，顺序由核心管。
+#
+# 对外（session）的消息和普通回测同一种帧 `!II 类型 长度 内容`：
+#   0  状态，后到覆盖：{"TaskStatus":0,"Progress":百分数,"Tuning":{"State":核心的状态,"Running":n,"Partial":x,"Count":已送出的行数,"Elapsed":毫秒}}
+#   1  终值，一次：{"TaskStatus":1,"Finished":true,"Exception":错误或空,"Tuning":核心的结果,"Count":行数,"Elapsed":毫秒}
+#   2  新跑完的几组，累加：[行…]
+# 云端集群只认 0 和 1：任务里 Tuning.Packed 为真时不发 2，到目前为止的所有行压缩后放在状态的
+# Tuning.Packed 里（base64(zlib(JSON 数组))），服务端拆开。
+# 反方向收到任何内容 = 不再找新的参数，用已有的结果去检验；断开 = 不用跑了。
+
+import base64
+import ctypes
+import json
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+# 一组最长跑多久：最慢的一组的这么多倍，至少这么多秒。超过就当它死循环，算这一组出错
+TUNING_SLOW_TIMES = 20
+TUNING_SLOW_MIN = 120
+# 状态最快多久报一次（秒）
+TUNING_TICK = 0.5
+# 核心只读这几项
+TUNING_KEYS = ('TaskStatus', 'Exception', 'Crash', 'Stopped', 'Summary')
+# 策略用到就先在父进程里装好，fork 出来的每一组不用再装
+TUNING_PACKAGES = ('numpy', 'pandas', 'talib', 'scipy', 'statsmodels', 'sklearn')
+
+# time.time 在回测里是虚拟时间
+tuningNow = time.time
+
+
+def tuningMemory():
+    '''这台机器的内存（字节），取不到是 0'''
+    try:
+        if os.name != 'nt':
+            return os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [('dwLength', ctypes.c_uint32), ('dwMemoryLoad', ctypes.c_uint32)] + [
+                (n, ctypes.c_uint64) for n in ('total', 'b', 'c', 'd', 'e', 'f', 'g')]
+        m = MemoryStatus()
+        m.dwLength = ctypes.sizeof(m)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return m.total
+    except Exception:
+        return 0
+
+
+def tuningParallel(n):
+    '''同时跑几组。没指定时留一个核，每组按 1GB 内存算；指定了也不超过核数。云端总是指定的：容器里看到的是整台机器的核数'''
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        n = 0
+    try:
+        import multiprocessing
+        cores = multiprocessing.cpu_count()
+    except Exception:
+        cores = 0
+    if n > 0:
+        return min(n, cores or 256)
+    cores = cores or 2
+    memory = tuningMemory()
+    return max(1, min(cores - 1, int(memory >> 30) if memory else 4))
+
+
+def tuningJobTask(task, job):
+    '''把一组的参数、选项放进普通回测任务'''
+    values = dict(((str(a[0]), a[1]), a[2]) for a in job['Args'])
+    out = dict((k, task[k]) for k in task if k != 'Tuning')
+    out['Id'] = job['Id']
+    out['Code'] = [[c[0], [[a[0], values.get((str(c[2]), a[0]), a[1])] + list(a[2:]) for a in c[1]], c[2]] for c in task['Code']]
+    out['Options'] = dict(job['Options'], DataServer=task['Options'].get('DataServer'))
+    if job.get('Exchanges'):
+        out['Exchanges'] = job['Exchanges']
+    return out
+
+
+def tuningFrame(sock, kind, obj):
+    data = json.dumps(obj).encode('utf-8')
+    sock.sendall(struct.pack('!II', kind, len(data)) + data)
+
+
+def tuningFrames(buf):
+    '''取出收全了的帧，返回 [(类型, 内容)…] 和剩下的'''
+    out = []
+    while len(buf) >= 8:
+        kind, size = struct.unpack('!II', buf[:8])
+        if len(buf) < 8 + size:
+            break
+        out.append((kind, buf[8:8 + size]))
+        buf = buf[8 + size:]
+    return out, buf
+
+
+def tuningChild():
+    '''每一组的进程一开始做的：让着实盘，内存不够时先结束它，父进程没了就退出，随机数各组不同'''
+    try:
+        os.nice(10)
+    except Exception:
+        pass
+    if sys.platform.startswith('linux'):
+        try:
+            with open('/proc/self/oom_score_adj', 'w') as f:
+                f.write('1000')
+        except (IOError, OSError):
+            pass
+        try:
+            ctypes.CDLL(None).prctl(1, 9)
+        except Exception:
+            pass
+    import random
+    random.seed()
+    if 'numpy' in sys.modules:
+        sys.modules['numpy'].random.seed()
+
+
+class TuningFork(object):
+    '''Linux：从本进程 fork 一份来跑 run(任务, 连接)'''
+
+    def __init__(self, run, session):
+        self.run, self.session = run, session
+
+    def listen(self):
+        return None
+
+    def start(self, task):
+        a, b = socket.socketpair()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                a.close()
+                self.session.close()
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                tuningChild()
+                self.run(task, b)
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except BaseException:
+                import traceback
+                try:
+                    tuningFrame(b, 1, {'TaskStatus': 1, 'Error': traceback.format_exc()})
+                except Exception:
+                    pass
+            finally:
+                os._exit(0)
+        b.close()
+        return pid, a, None
+
+    def stop(self, pid):
+        '''结束并收尸，返回它自己退出时的状态；被这里结束的返回 None'''
+        for i in range(2):
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                return -(status & 127) if status & 127 else status >> 8
+            if i == 0:
+                time.sleep(0.01)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        os.waitpid(pid, 0)
+        return None
+
+
+class TuningSpawn(object):
+    '''其它系统：另起解释器执行同一份代码，任务从标准输入给它，结果经本机连接回来'''
+
+    BOOT = ("import sys,json,base64\n"
+            "p=json.loads(base64.b64decode(sys.stdin.readline()).decode('utf-8'))\n"
+            "exec(p['source'] if sys.version_info[0]>=3 else p['source'].encode('utf-8'),{'__name__':'__main__','__trial__':p})\n")
+
+    def __init__(self, source):
+        if not source:
+            raise Exception('this node is too old for parameter tuning: restart it to update')
+        self.source = source if isinstance(source, str) else source.decode('utf-8')
+        self.token = base64.b16encode(os.urandom(16)).decode('ascii')
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.bind(('127.0.0.1', 0))
+        self.server.listen(64)
+
+    def listen(self):
+        return self.server
+
+    def start(self, task):
+        payload = {'source': self.source, 'task': task, 'port': self.server.getsockname()[1], 'token': self.token}
+        opts = {}
+        if os.name == 'nt':
+            # 不弹黑框、低优先级
+            opts['creationflags'] = 0x08000000 | 0x00004000
+        p = subprocess.Popen([sys.executable, '-c', self.BOOT], stdin=subprocess.PIPE, stdout=open(os.devnull, 'w'), **opts)
+        try:
+            p.stdin.write(base64.b64encode(json.dumps(payload).encode('utf-8')) + b'\n')
+            p.stdin.flush()
+        except (IOError, OSError):
+            pass
+        # 标准输入一直开着：对端读到结尾就知道父进程没了
+        return p, None, task['Id']
+
+    def accept(self):
+        '''一组连上来了：返回 (编号, 连接)；不认识的返回 None'''
+        sock, _ = self.server.accept()
+        sock.settimeout(5)
+        try:
+            hello = b''
+            while len(hello) < 48:
+                part = sock.recv(48 - len(hello))
+                if not part:
+                    raise IOError('closed')
+                hello += part
+            if hello[:32].decode('ascii') != self.token:
+                raise IOError('unknown')
+            sock.settimeout(None)
+            return int(hello[32:]), sock
+        except Exception:
+            sock.close()
+            return None
+
+    def stop(self, p):
+        code = p.poll()
+        if code is None:
+            time.sleep(0.01)
+            code = p.poll()
+        if code is None:
+            try:
+                p.kill()
+            except OSError:
+                pass
+            p.wait()
+        try:
+            p.stdin.close()
+        except (IOError, OSError):
+            pass
+        return code
+
+
+def tuningTrial(trial, run):
+    '''TuningSpawn 起的解释器走到这里：连回去，跑这一组'''
+    def watch():
+        try:
+            while sys.stdin.readline():
+                pass
+        except Exception:
+            pass
+        os._exit(1)
+    t = threading.Thread(target=watch)
+    t.daemon = True
+    t.start()
+    sock = socket.create_connection(('127.0.0.1', trial['port']))
+    sock.sendall(('%s%016d' % (trial['token'], trial['task']['Id'])).encode('ascii'))
+    tuningChild()
+    try:
+        run(trial['task'], sock)
+    except BaseException:
+        import traceback
+        try:
+            tuningFrame(sock, 1, {'TaskStatus': 1, 'Error': traceback.format_exc()})
+        except Exception:
+            pass
+    os._exit(0)
+
+
+class Tuning(object):
+    '''lib：带 api_tuning 的引擎库；runner：TuningFork 或 TuningSpawn'''
+
+    def __init__(self, lib, task, session, runner):
+        if not hasattr(lib, 'api_tuning'):
+            raise Exception('the backtest engine library is an old version without parameter tuning')
+        self.api = lib.api_tuning
+        self.api.restype = ctypes.c_char_p
+        self.api.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        self.task, self.session, self.runner = task, session, runner
+        self.parallel = tuningParallel(task['Tuning'].get('Parallel'))
+        self.began = tuningNow()
+        self.id = 0
+        self.queue, self.trials, self.buf = [], {}, {}
+        # 每段历史先让一组单独跑，把行情下载好，同一段的其他组再开始
+        self.warm = {}
+        self.slowest = 0
+        self.count = 0
+        # 所有行都放在状态里：每行的 JSON，和压缩好的整份（有新行就重做）
+        self.pack = bool(task['Tuning'].get('Packed'))
+        self.kept, self.packed = [], ''
+        self.state = None
+        self.done = False
+        self.reported = 0
+        self.dirty = True
+
+    def core(self, method, **args):
+        if self.id:
+            args['Id'] = self.id
+        r = json.loads(self.api(method.encode('ascii'), json.dumps(args).encode('utf-8')).decode('utf-8'))
+        if 'Error' in r:
+            raise Exception(r['Error'])
+        return r['Ok']
+
+    def elapsed(self):
+        return int((tuningNow() - self.began) * 1000)
+
+    def report(self, force=False):
+        now = tuningNow()
+        if not force and (not self.dirty or now - self.reported < TUNING_TICK):
+            return
+        self.reported, self.dirty = now, False
+        partial = sum(t['part'] for t in self.trials.values())
+        total = self.state.get('Total') or 0
+        percent = min(99.0, (self.state.get('Done', 0) + partial) * 100.0 / total) if total else 0
+        tuning = {'State': self.state, 'Running': len(self.trials), 'Partial': round(partial, 4), 'Count': self.count, 'Elapsed': self.elapsed()}
+        if self.pack:
+            if self.kept and not self.packed:
+                self.packed = base64.b64encode(zlib.compress(('[' + ','.join(self.kept) + ']').encode('utf-8'))).decode('ascii')
+            tuning['Packed'] = self.packed
+        tuningFrame(self.session, 0, {'TaskStatus': 0, 'Status': '', 'Progress': round(percent, 2), 'Tuning': tuning})
+
+    def publish(self):
+        state = self.core('State', From=self.count)
+        rows = state.pop('Rows')
+        state.pop('Id', None)
+        self.state = state
+        if rows:
+            if self.pack:
+                self.kept.extend(json.dumps(r) for r in rows)
+                self.packed = ''
+            else:
+                tuningFrame(self.session, 2, rows)
+            self.count += len(rows)
+        self.dirty = True
+
+    def window(self, job):
+        return '%s-%s' % (job['Options'].get('TimeBegin'), job['Options'].get('TimeEnd'))
+
+    def fill(self):
+        want = self.parallel - len(self.trials) - len(self.queue)
+        if not self.done and want > 0:
+            r = self.core('Next', Count=want)
+            self.queue.extend(r['Jobs'])
+            self.done = r['Done']
+        i = 0
+        while i < len(self.queue) and len(self.trials) < self.parallel:
+            win = self.window(self.queue[i])
+            if self.warm.get(win) == 'loading':
+                i += 1
+                continue
+            job = self.queue.pop(i)
+            self.warm.setdefault(win, 'loading')
+            handle, sock, _ = self.runner.start(tuningJobTask(self.task, job))
+            self.trials[job['Id']] = {'handle': handle, 'sock': sock, 'buf': b'', 'win': win, 'part': 0.0, 'began': tuningNow()}
+            self.dirty = True
+
+    def finish(self, id, result, error=None):
+        t = self.trials.pop(id)
+        code = self.runner.stop(t['handle'])
+        if t['sock']:
+            t['sock'].close()
+        if result is None:
+            if error is None:
+                error = 'the backtest process was killed, probably out of memory' if code == -9 else 'the backtest process exited without a result (exit code %s)' % code
+            result = {'Error': error}
+        if result.get('Error'):
+            result = {'Error': result['Error']}
+            if self.warm.get(t['win']) == 'loading':
+                del self.warm[t['win']]
+        else:
+            self.warm[t['win']] = 'ready'
+            self.slowest = max(self.slowest, tuningNow() - t['began'])
+            result = dict((k, result[k]) for k in TUNING_KEYS if k in result)
+        self.core('Report', Job=id, Result=result)
+        self.publish()
+
+    def read(self, id):
+        t = self.trials[id]
+        try:
+            data = t['sock'].recv(1 << 18)
+        except (IOError, OSError):
+            data = b''
+        if not data:
+            self.finish(id, None)
+            return
+        frames, t['buf'] = tuningFrames(t['buf'] + data)
+        for kind, body in frames:
+            r = json.loads(body.decode('utf-8', 'replace'))
+            if kind == 1:
+                self.finish(id, r)
+                return
+            if isinstance(r.get('Progress'), (int, float)):
+                t['part'] = min(1.0, max(0.0, r['Progress'] / 100.0))
+                self.dirty = True
+
+    def step(self):
+        server = self.runner.listen()
+        socks = dict((t['sock'], id) for id, t in self.trials.items() if t['sock'])
+        watch = list(socks) + [self.session] + ([server] if server else [])
+        ready = select.select(watch, [], [], TUNING_TICK / 2)[0]
+        for s in ready:
+            if s is self.session:
+                if not s.recv(4096):
+                    raise EOFError()
+                self.core('Conclude')
+            elif s is server:
+                got = self.runner.accept()
+                if got and got[0] in self.trials:
+                    self.trials[got[0]]['sock'] = got[1]
+            elif socks[s] in self.trials:
+                self.read(socks[s])
+        now = tuningNow()
+        limit = max(TUNING_SLOW_MIN, self.slowest * TUNING_SLOW_TIMES)
+        for id in list(self.trials):
+            t = self.trials[id]
+            if t['sock'] is None and t['handle'].poll() is not None:
+                # 很快就跑完的：进程已经退出，连接还在队列里等着接，下一轮再看
+                if t.get('gone'):
+                    self.finish(id, None)
+                t['gone'] = True
+            elif self.slowest > 0 and now - t['began'] > limit:
+                self.finish(id, None, 'the backtest took too long')
+            elif self.warm.get(t['win']) == 'loading' and now - t['began'] > TUNING_SLOW_MIN:
+                # 打头的一组迟迟不完（行情很多，或者就是它死循环）：不再让别的组等它
+                self.warm[t['win']] = 'slow'
+
+    def loop(self):
+        config = dict((k, v) for k, v in self.task['Tuning'].items() if k not in ('Parallel', 'Packed'))
+        self.state = self.core('Open', Tuning=config, Task={'Options': self.task['Options'], 'Exchanges': self.task['Exchanges']})
+        self.id = self.state.pop('Id')
+        self.state.pop('Rows', None)
+        while True:
+            self.fill()
+            self.report()
+            if self.done and not self.trials and not self.queue:
+                break
+            self.step()
+        self.report(True)
+        return self.core('Result')
+
+    def close(self):
+        for t in list(self.trials.values()):
+            self.runner.stop(t['handle'])
+
+    def Run(self):
+        result, error = None, ''
+        try:
+            result = self.loop()
+            error = result.get('Error') or ''
+        except (EOFError, socket.error):
+            # 对端没了
+            return
+        except Exception as e:
+            error = str(e) or type(e).__name__
+        finally:
+            self.close()
+        try:
+            tuningFrame(self.session, 1, {'TaskStatus': 1, 'Finished': True, 'Exception': error, 'Tuning': result, 'Count': self.count, 'Elapsed': self.elapsed()})
+            self.session.shutdown(socket.SHUT_RDWR)
+        except socket.error:
+            pass
+
+
+def runTuning(lib, task, session, run, source):
+    '''run(任务, 连接)：在当前进程里跑一次普通回测，状态和结果写到连接上'''
+    if sys.platform.startswith('linux'):
+        code = '\n'.join(c[0] for c in task['Code'] if isinstance(c[0], type('')))
+        for name in TUNING_PACKAGES:
+            if re.search(r'(?m)^\s*(import|from)\s+(\w+\s*,\s*)*' + name + r'\b', code):
+                try:
+                    __import__(name)
+                except Exception:
+                    pass
+        runner = TuningFork(run, session)
+    else:
+        runner = TuningSpawn(source)
+    Tuning(lib, task, session, runner).Run()
 
 class DummySession():
     def send(self, *args):
@@ -2334,6 +2848,9 @@ class DummySession():
         pass
 
 if __name__ == '__main__':
+    if gg.get('__trial__'):
+        # 调优起的解释器：只跑一组
+        tuningTrial(gg['__trial__'], runTuningBacktest)
     btUUID = taskUUID()
     session = None
     if btUUID == 'dummy':
@@ -2341,6 +2858,8 @@ if __name__ == '__main__':
     else:
         session = DummySession()
     if session is not None:
-        Backtest(__cfg__, session).Run()
-
-
+        cfg = __cfg__
+        if cfg.get('Tuning') and btUUID == 'dummy':
+            runTuning(loadEngine(cfg['Options'].get('DataServer'))[0], cfg, session, runTuningBacktest, gg.get('__source__'))
+        else:
+            Backtest(cfg, session).Run()
